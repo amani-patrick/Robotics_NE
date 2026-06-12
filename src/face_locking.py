@@ -122,10 +122,20 @@ class LockState(Enum):
     # Could add LOST_RECOVERING state if we want hysteresis
 
 class FaceLockSystem:
-    def __init__(self, target_name: str, matcher: FaceDBMatcher, detector: Haar5ptDetector):
+    def __init__(
+        self,
+        target_name: str,
+        matcher: FaceDBMatcher,
+        detector: Haar5ptDetector,
+        *,
+        draw_ui: bool = True,
+        enable_actions: bool = True,
+    ):
         self.target_name = target_name
         self.matcher = matcher
         self.det = detector
+        self.draw_ui = draw_ui
+        self.enable_actions = enable_actions and draw_ui
         self.state = LockState.SEARCHING
         
         self.action_det = FaceActionDetector()
@@ -133,7 +143,7 @@ class FaceLockSystem:
         
         self.locked_frames = 0
         self.lost_frames = 0
-        self.MAX_LOST_FRAMES = 10  # Tolerance before unlocking
+        self.MAX_LOST_FRAMES = 60
         
         # We need to store the session file name
         ts = time.strftime("%Y%m%d%H%M%S")
@@ -142,6 +152,7 @@ class FaceLockSystem:
         
         self.last_faces = []
         self.last_similarity = 0.0
+        self._locked_similarity = 0.0  # hold last good score while LOCKED
         
         print(f"[FaceLock] Initialized. Target: {target_name}. Log: {self.history_file}")
 
@@ -167,7 +178,8 @@ class FaceLockSystem:
         vis = frame.copy()
         H, W = vis.shape[:2]
 
-        faces, mp_res = self.det.detect_with_mesh(frame, max_faces=5)
+        max_faces = 5 if self.draw_ui else 2
+        faces, mp_res = self.det.detect_with_mesh(frame, max_faces=max_faces)
 
         # 1. Process all faces to find matches
         # We want to identify everyone, but only "lock" on the target.
@@ -175,26 +187,22 @@ class FaceLockSystem:
         target_sim = 0.0
 
         for f in faces:
-            # Default gray box for unknown/processing
-            cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (100, 100, 100), 1)
+            if self.draw_ui:
+                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (100, 100, 100), 1)
 
             aligned, _ = align_face_5pt(frame, f.kps, out_size=(112, 112))
             emb = embedder.embed(aligned)
             mr = self.matcher.match(emb)
 
             if mr.accepted:
-                # It is a known person
-                # Robust case-insensitive substring match for suffixes/prefixes like 'User' or '1'
                 is_target = (self.target_name.lower() in mr.name.lower()) or (mr.name.lower() in self.target_name.lower())
                 
                 if is_target:
-                    # Keep track of the best target candidate
                     if mr.similarity > target_sim:
                         target_sim = mr.similarity
                         target_face = f
-                else:
-                    # Just label other known people immediately
-                    cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (255, 200, 0), 2) # Cyan/Gold
+                elif self.draw_ui:
+                    cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (255, 200, 0), 2)
                     cv2.putText(
                         vis,
                         mr.name,
@@ -204,9 +212,8 @@ class FaceLockSystem:
                         (255, 200, 0),
                         2
                     )
-            else:
-                # Draw red box and Unknown label for unrecognized people
-                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 0, 255), 2) # Red
+            elif self.draw_ui:
+                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 0, 255), 2)
                 cv2.putText(
                     vis,
                     "Unknown",
@@ -217,19 +224,17 @@ class FaceLockSystem:
                     2
                 )
 
-        # 2. State Machine Logic for Target
-        
-        # Handle state transitions based on whether target was found this frame
         if self.state == LockState.SEARCHING:
-            cv2.putText(
-                vis,
-                f"SEARCHING: {self.target_name}",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (0, 165, 255),
-                2
-            )
+            if self.draw_ui:
+                cv2.putText(
+                    vis,
+                    f"SEARCHING: {self.target_name}",
+                    (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 165, 255),
+                    2
+                )
 
             if target_face is not None:
                 self.state = LockState.LOCKED
@@ -245,74 +250,90 @@ class FaceLockSystem:
                 self.lost_frames = 0
                 f = target_face
                 
-                # Highlight Target
-                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 255, 0), 3)
-                cv2.putText(
-                    vis,
-                    f"TARGET: {self.target_name}",
-                    (f.x1, f.y1 - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 255, 0),
-                    2
-                )
+                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 255, 0), 3 if self.draw_ui else 2)
+                if self.draw_ui:
+                    cv2.putText(
+                        vis,
+                        f"TARGET: {self.target_name} ({target_sim:.2f})",
+                        (f.x1, f.y1 - 10),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6,
+                        (0, 255, 0),
+                        2
+                    )
                 
-                # Action Detection on Target
-                if mp_res and mp_res.multi_face_landmarks:
-                    fw_x, fw_y = (f.x1 + f.x2) / 2, (f.y1 + f.y2) / 2
-                    best_lm = None
-                    min_dist = float("inf")
+                if self.enable_actions and mp_res is not None:
+                    raw_lms = None
+                    if hasattr(mp_res, "face_landmarks") and mp_res.face_landmarks:
+                        raw_lms = mp_res.face_landmarks
+                    elif hasattr(mp_res, "multi_face_landmarks") and mp_res.multi_face_landmarks:
+                        raw_lms = [lm.landmark for lm in mp_res.multi_face_landmarks]
 
-                    for lm_list in mp_res.multi_face_landmarks:
-                        nose = lm_list.landmark[1]
-                        nx, ny = nose.x * W, nose.y * H
-                        dist = ((nx - fw_x) ** 2 + (ny - fw_y) ** 2) ** 0.5
+                    if raw_lms:
+                        fw_x, fw_y = (f.x1 + f.x2) / 2, (f.y1 + f.y2) / 2
+                        best_lm = None
+                        min_dist = float("inf")
 
-                        if dist < min_dist:
-                            min_dist = dist
-                            best_lm = lm_list.landmark
+                        for lm_list in raw_lms:
+                            nose = lm_list[1]
+                            nx, ny = nose.x * W, nose.y * H
+                            dist = ((nx - fw_x) ** 2 + (ny - fw_y) ** 2) ** 0.5
 
-                    if best_lm and min_dist < max(f.x2 - f.x1, f.y2 - f.y1):
-                        actions = self.action_det.detect(best_lm, W, H)
-                        for atype, desc in actions:
-                            self.log_action(atype, desc)
-                            cv2.putText(
-                                vis,
-                                f"ACT: {atype}",
-                                (10, H - 40),
-                                cv2.FONT_HERSHEY_SIMPLEX,
-                                0.7,
-                                (0, 255, 255),
-                                2
-                            )
+                            if dist < min_dist:
+                                min_dist = dist
+                                best_lm = lm_list
+
+                        if best_lm and min_dist < max(f.x2 - f.x1, f.y2 - f.y1):
+                            actions = self.action_det.detect(best_lm, W, H)
+                            for atype, desc in actions:
+                                if atype in ("MOVE_LEFT", "MOVE_RIGHT"):
+                                    continue
+                                self.log_action(atype, desc)
+                                cv2.putText(
+                                    vis,
+                                    f"ACT: {atype}",
+                                    (10, H - 40),
+                                    cv2.FONT_HERSHEY_SIMPLEX,
+                                    0.7,
+                                    (0, 255, 255),
+                                    2,
+                                )
             else:
-                # Target not found this frame
                 self.lost_frames += 1
-                cv2.putText(
-                    vis,
-                    f"LOCKED: {self.target_name}", # Header matches
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (0, 255, 0),
-                    2
-                )
-                cv2.putText(
-                    vis,
-                    f"LOST ({self.lost_frames}/{self.MAX_LOST_FRAMES})",
-                    (10, 60),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 0, 255),
-                    2
-                )
+                if self.draw_ui:
+                    cv2.putText(
+                        vis,
+                        f"LOCKED: {self.target_name}",
+                        (10, 30),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8,
+                        (0, 255, 0),
+                        2
+                    )
+                    cv2.putText(
+                        vis,
+                        f"LOST ({self.lost_frames}/{self.MAX_LOST_FRAMES})",
+                        (10, 60),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.7,
+                        (0, 0, 255),
+                        2
+                    )
 
                 if self.lost_frames > self.MAX_LOST_FRAMES:
                     self.state = LockState.SEARCHING
                     self.log_action("LOCK_LOST", "Target disappeared")
 
         self.last_faces = faces
-        self.last_similarity = target_sim
+        if target_sim > 0:
+            self._locked_similarity = target_sim
+            self.last_similarity = target_sim
+        elif self.state == LockState.SEARCHING:
+            self._locked_similarity = 0.0
+            self.last_similarity = 0.0
+        else:
+            # LOCKED but target missing this frame — keep last good confidence
+            self.last_similarity = self._locked_similarity
         return vis, target_face, self.state
 
 

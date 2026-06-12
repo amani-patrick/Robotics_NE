@@ -7,8 +7,8 @@ const path = require('path');
 // Configuration
 // On VPS, we connect to local mosquitto. On PC, we might want to connect to VPS IP?
 // For Backend (running on VPS), it should connect to localhost (its own mosquitto).
-const MQTT_BROKER = 'mqtt://157.173.101.159';
-const TEAM_ID = 'dragonfly';
+const MQTT_BROKER = process.env.MQTT_BROKER || 'mqtt://127.0.0.1';
+const TEAM_ID = 'benax';
 const MQTT_TOPIC_VS = `vision/${TEAM_ID}/movement`;
 const WS_PORT = 9002;
 const HTTP_PORT = 8080; // Port for Dashboard HTML

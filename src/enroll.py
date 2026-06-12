@@ -27,10 +27,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from .display_util import compact_overlay, draw_text_lines, font_metrics, prepare_display, setup_display_window
 import cv2
 import numpy as np
 from .haar_5pt import Haar5ptDetector, align_face_5pt
 from .embed import ArcFaceEmbedderONNX
+from .camera_util import list_cameras, open_camera
 
 
 # -------------------------
@@ -82,16 +85,8 @@ def mean_embedding(embeddings: List[np.ndarray]) -> np.ndarray:
 
 
 def _open_any_camera(indices: List[int] = [0, 1, 2, 3]) -> cv2.VideoCapture:
-    """
-    Try a list of camera indices and return the first opened capture.
-    Raises RuntimeError if none can be opened.
-    """
-    for idx in indices:
-        cap = cv2.VideoCapture(idx)
-        if cap.isOpened():
-            return cap
-        cap.release()
-    raise RuntimeError(f"Failed to open camera. Tried indices: {indices}")
+    """Deprecated — use camera_util.open_camera."""
+    return open_camera(index=indices[0] if len(indices) == 1 else None)
 
 
 # -------------------------
@@ -143,48 +138,47 @@ def draw_status(
     msg: str = "",
 ) -> None:
     total = base_count + new_count
-    lines = [
-        f"ENROLL: {name}",
-        f"Existing: {base_count} | New: {new_count} | Total: {total} / {needed}",
-        f"Auto: {'ON' if auto else 'OFF'} (toggle: a)",
-        "SPACE=capture | s=save | r=reset NEW | q=quit",
-    ]
+    h, w = frame.shape[:2]
+    if compact_overlay(h, w):
+        short_msg = (msg[:32] + "...") if msg and len(msg) > 35 else msg
+        lines = [
+            short_msg,
+            f"ENROLL: {name}",
+            f"Ex:{base_count} New:{new_count} Tot:{total}/{needed}",
+            f"Auto:{'ON' if auto else 'OFF'}  SPC/s/r/q",
+        ]
+    else:
+        lines = [
+            f"ENROLL: {name}",
+            f"Existing: {base_count} | New: {new_count} | Total: {total} / {needed}",
+            f"Auto: {'ON' if auto else 'OFF'} (toggle: a)",
+            "SPACE=capture | s=save | r=reset NEW | q=quit",
+        ]
     if msg:
-        lines.insert(0, msg)
-
-    y = 30
-    for line in lines:
-        cv2.putText(
-            frame,
-            line,
-            (10, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (0, 0, 0),
-            4,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            frame,
-            line,
-            (10, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (255, 255, 255),
-            2,
-            cv2.LINE_AA,
-        )
-        y += 26
+        lines = [msg] + [ln for ln in lines if ln != msg]
+    draw_text_lines(frame, [ln for ln in lines if ln])
 
 
 # -------------------------
 # Main
 # -------------------------
 def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Enroll speaker face template")
+    parser.add_argument("--name", type=str, help="Speaker name (e.g. Alice)")
+    parser.add_argument("--camera", type=int, default=None, help="Camera index")
+    parser.add_argument("--list-cameras", action="store_true", help="List cameras and exit")
+    args = parser.parse_args()
+
+    if args.list_cameras:
+        list_cameras()
+        return
+
     cfg = EnrollConfig()
     ensure_dirs(cfg)
 
-    name = input("Enter person name to enroll (e.g., Alice): ").strip()
+    name = (args.name or input("Enter person name to enroll (e.g., Alice): ")).strip()
     if not name:
         print("No name provided. Exiting.")
         return
@@ -213,12 +207,14 @@ def main():
     auto = False
     last_auto = 0.0
 
-    # Try several camera indices so it works across different machines
-    cap = _open_any_camera()
+    cap = open_camera(index=args.camera)
+    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    min_face = max(24, min(70, min(frame_w, frame_h) // 3))
+    det.min_size = (min_face, min_face)
 
-    cv2.namedWindow(cfg.window_main, cv2.WINDOW_NORMAL)
-    cv2.namedWindow(cfg.window_aligned, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(cfg.window_aligned, 240, 240)
+    setup_display_window(cfg.window_main, 1280, 720)
+    setup_display_window(cfg.window_aligned, 240, 240)
 
     print("\nEnrollment started.")
     if base_samples:
@@ -274,20 +270,9 @@ def main():
                 frames = 0
                 t0 = time.time()
 
-            if fps is not None:
-                cv2.putText(
-                    vis,
-                    f"FPS: {fps:.1f}",
-                    (10, vis.shape[0] - 12),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 0),
-                    2,
-                    cv2.LINE_AA,
-                )
-
+            display = prepare_display(vis)
             draw_status(
-                vis,
+                display,
                 name=name,
                 base_count=len(base_samples),
                 new_count=len(new_samples),
@@ -295,8 +280,16 @@ def main():
                 auto=auto,
                 msg=status_msg,
             )
+            if fps is not None:
+                fh, fw = display.shape[:2]
+                _, _, _, line_step, margin = font_metrics(fh, fw)
+                draw_text_lines(
+                    display,
+                    [f"FPS: {fps:.1f}"],
+                    y_start=fh - margin,
+                )
 
-            cv2.imshow(cfg.window_main, vis)
+            cv2.imshow(cfg.window_main, display)
             key = cv2.waitKey(1) & 0xFF
 
             if key == ord("q"):

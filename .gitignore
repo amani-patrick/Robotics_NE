@@ -10,3 +10,5 @@ node_modules/
 dp.txt
 .venv/
 __pycache__/
+logs/
+data/enroll/

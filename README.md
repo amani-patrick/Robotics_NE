@@ -1,129 +1,215 @@
-# Face Recognition with ArcFace ONNX and 5-Point Alignment
+# BENAX — AI-Powered Single-Speaker Face Recognition & Camera Tracking
 
-
-This project implements a **Distributed Face Recognition and Tracking System** for IoT-based servo control using:
-
-- **ArcFace** model (ONNX) for face recognition
-- **5-point facial landmark alignment** for precise face detection
-- **MQTT** for distributed communication between components
-- **ESP8266** microcontroller for edge-based servo control
-- **Real-time Web Dashboard** for system monitoring
-
-The system is designed for **embedded systems applications**, demonstrating how computer vision, IoT communication, and edge computing work together in a practical face-tracking servo control system.
-
-## Table of Contents
-
-- [Assessment Details (Week 06)](#assessment-details-week-06)
-- [System Architecture](#system-architecture)
-- [Features](#features)
-- [Project Structure](#project-structure)
-- [Quick Start](#quick-start)
-- [Usage](#usage)
+Integrated assessment system: enroll one speaker, lock onto that identity in real time, track horizontal position, and drive a servo-mounted camera via **MQTT** on **ESP32** (signal pin **D13 / GPIO 13**).
 
 ## System Architecture
 
-This distributed system consists of four main components:
+```mermaid
+flowchart LR
+    CAM[USB Camera] --> PC[PC Vision Node]
+    PC -->|ArcFace + Haar/FaceMesh| REC[Single-Speaker Lock]
+    REC --> TRK[Track horizontal error]
+    TRK --> CMD[Motor commands]
+    CMD -->|MQTT publish| BRK[Mosquitto Broker]
+    BRK -->|MQTT subscribe| ESP[ESP32 + Servo D13]
+    PC --> LOG[CSV Evidence Log]
+    BRK --> DASH[Web Dashboard optional]
+```
 
-1. **Vision Node (PC)**: Detects, recognizes, and tracks faces using ArcFace and MediaPipe. Publishes movement commands via MQTT.
-2. **MQTT Broker (VPS)**: Central message broker facilitating communication between all components.
-3. **ESP8266 (Edge Controller)**: Subscribes to movement commands and controls a servo motor to physically track the detected face.
-4. **Web Dashboard**: Real-time visualization of system status, tracking data, and lock status.
+### Recognize → Track → Command Pipeline
 
-## Features
+```mermaid
+flowchart TD
+    A[Capture frame] --> B[Detect all faces]
+    B --> C[Align 112x112 + ArcFace embed]
+    C --> D{Match enrolled speaker?}
+    D -->|Yes| E[LOCKED — track bbox center]
+    D -->|No| F[Ignore other faces]
+    E --> G{cx vs frame center}
+    G -->|left of deadband| H[MOVED_LEFT]
+    G -->|right of deadband| I[MOVED_RIGHT]
+    G -->|in deadband| J[CENTERED / STOPPED]
+    D -->|Speaker lost| K[OUT_OF_FRAME / SCAN]
+    H --> L[Publish MQTT JSON]
+    I --> L
+    J --> L
+    K --> L
+    L --> M[ESP32 moves servo on D13]
+    L --> N[CSV evidence log]
+```
 
-- **Face Recognition & Locking**: Lock onto a specific enrolled identity and track their movements
-- **Distributed Architecture**: Components communicate via MQTT, allowing flexible deployment
-- **Real-time Servo Control**: ESP8266 controls servo motor based on face position
-- **Live Dashboard**: Web-based monitoring with WebSocket updates
-- **Action Detection**: Detects blinks, smiles, and head movements
-- **CPU-friendly**: Runs on standard laptops without GPU requirements
+## Hardware Wiring (ESP32)
+
+| Servo wire | Connect to |
+|------------|------------|
+| Signal (orange/yellow) | **D13 (GPIO 13)** |
+| VCC (red) | **5V external supply** |
+| GND (black/brown) | **GND (common with ESP32 GND)** |
+
+> Use a separate 5V supply for the servo. Do not draw servo current from the ESP32 3.3V pin.
 
 ## Project Structure
 
 ```
-Face_recognition_with_Arcface/
+face-mqtt-servo-v2/
 ├── src/
-│   ├── vision_node.py       # Main vision processing + MQTT publisher
-│   ├── face_locking.py      # Face locking & action detection
-│   ├── haar_5pt.py          # Face detection core
-│   └── recognize.py         # ArcFace recognition
-├── backend/
-│   ├── server.js            # MQTT-to-WebSocket relay
-│   └── package.json
-├── dashboard/
-│   └── index.html           # Real-time web dashboard
-├── esp8266/
-│   └── vision_servo/
-│       └── vision_servo.ino # Arduino firmware for ESP8266
-├── data/
-│   └── db/                  # Face database (face_db.npz)
+│   ├── enroll.py          # Activity 1 — speaker enrollment (10–30 samples)
+│   ├── recognize.py       # Multi-face recognition demo
+│   ├── face_locking.py    # Activity 2 — single-identity speaker lock
+│   ├── tracker.py         # Activity 3 — error → motor commands
+│   ├── vision_node.py     # Main integrated pipeline + MQTT publisher
+│   ├── evidence_log.py    # Activity 5 — CSV operational evidence
+│   └── config.py          # Team ID, thresholds, broker defaults
+├── esp32/vision_servo/
+│   └── vision_servo.ino   # Activity 4 — ESP32 MQTT subscriber + servo
+├── data/db/               # Enrolled speaker templates
+├── logs/                  # Session CSV evidence files
 └── models/
     └── embedder_arcface.onnx
 ```
 
-## Quick Start
+## Quick Start (Exam Demo)
 
-### 1. Install Dependencies
+### 1. Install Python dependencies
+
 ```bash
 pip install -r requirements.txt
-cd backend && npm install
 ```
 
-### 2. Enroll Your Face
+Place `embedder_arcface.onnx` in `models/` if not already present.
+
+The face landmarker model (`models/face_landmarker.task`, ~3.6 MB) is required for accurate full-face detection on Python 3.13. If missing:
+
 ```bash
-python -m src.enroll --name irere
+curl -L -o models/face_landmarker.task \
+  https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
 ```
 
-### 3. Start the System
+### 2. Choose the correct camera
 
-**On VPS (or local MQTT broker):**
+List available cameras (built-in vs USB FalconEye):
+
+```bash
+python -m src.camera --list-cameras
+```
+
+Preview a specific index:
+
+```bash
+python -m src.camera --camera 1
+```
+
+Auto-select prefers **USB/external** cameras over built-in laptop webcams when both are connected.
+
+### 3. Start MQTT broker (PC)
+
 ```bash
 mosquitto -c mosquitto.conf
 ```
 
-**On PC - Terminal 1 (Backend):**
+### 4. Enroll the main speaker (Activity 1)
+
 ```bash
-cd backend
-npm start
+python -m src.enroll --name speaker --camera 1
 ```
 
-**On PC - Terminal 2 (Vision Node):**
+> **Important:** If you enrolled before the face-landmarker fix, re-enroll now — old templates may have captured mouth-only crops from Haar fallback.
+
+- Capture **10–30** samples: slight head turns, different expressions
+- Press **SPACE** to capture, **a** for auto-capture, **s** to save
+- Template stored in `data/db/face_db.npz`
+
+### 5. Flash ESP32 (Activity 4)
+
+1. Open `esp32/vision_servo/vision_servo.ino` in Arduino IDE
+2. Install libraries: **PubSubClient**, **ESP32Servo**
+3. Board: **ESP32 Dev Module**
+4. Edit Wi-Fi SSID/password and `MQTT_SERVER` (your PC's LAN IP)
+5. Upload firmware
+
+Servo signal → **D13**. Power servo from **5V supply**.
+
+### 6. Run vision node (Activities 2–3 + 5)
+
 ```bash
-python src/vision_node.py --broker 157.173.101.159 --name irere
+python -m src.vision_node --name speaker --broker 127.0.0.1 --camera 1
 ```
 
-### 4. Flash ESP8266
-Upload `esp8266/vision_servo/vision_servo.ino` using Arduino IDE.
+Or list cameras first:
 
-### 5. Access Dashboard
-Open: [http://157.173.101.159:9313]([http://157.173.101.159:9313/])
+```bash
+python -m src.vision_node --list-cameras
+python -m src.vision_node --name speaker --broker 127.0.0.1 --camera 0
+```
 
-## Assessment Details (Week 06)
+For ESP32 on Wi-Fi, use your PC LAN IP instead of `127.0.0.1`:
 
-### System Description
-This project implements a **Distributed Face Recognition and Locking System** using:
-1.  **Vision Node (PC)**: Detects, recognizes, and tracks faces using ArcFace and MediaPipe. Publishes movement commands.
-2.  **MQTT Broker (VPS)**: Facilitates communication between the PC, ESP8266, and Dashboard.
-3.  **ESP8266 (Edge)**: Subscribes to movement commands and controls a Servo motor to track the face.
-4.  **Web Dashboard**: Visualizes the real-time blocking status and tracking info.
+```bash
+python -m src.vision_node --name speaker --broker 192.168.1.100
+```
 
-### MQTT Topics
--   `vision/team313/movement`: JSON payload with `status` (MOVE_LEFT, MOVE_RIGHT, CENTERED), `target`, and `locked` state.
--   `vision/team313/heartbeat`: System health status.
+Press **q** to quit. Evidence CSV written to `logs/session_<name>_<timestamp>.csv`.
 
-### Live Dashboard
-**URL**: [http://157.173.101.159:9313/]
+### 7. Optional dashboard
 
-## Face Locking
-The new Face Locking feature (`src/face_locking.py` and `vision_node.py`) allows you to track a single enrolled identity continuously.
+```bash
+cd backend && npm install && npm start
+```
 
-**How it works:**
-1.  **Search**: The system looks for the user using ArcFace recognition.
-2.  **Lock**: Once found, it tracks the user's face position.
-3.  **Action Detection**: It measures facial landmarks to detect:
-    - **Blinks**: Using Eye Aspect Ratio (EAR).
-    - **Smiles**: Using mouth width ratios.
-    - **Movement**: Using nose position (Left/Right).
+Open `http://localhost:8080`
 
-**History**:
-A file named `<name>_history_<timestamp>.txt` is created to record all detected actions.
+## MQTT Topics & Commands
+
+| Topic | Direction | Payload |
+|-------|-----------|---------|
+| `vision/benax/movement` | PC → ESP32 | JSON: `status`, `confidence`, `target`, `locked`, `timestamp` |
+| `vision/benax/heartbeat` | Both | `{"node":"...", "status":"ONLINE"}` |
+
+| Command | Meaning |
+|---------|---------|
+| `MOVED_LEFT` | Speaker left of center — rotate camera left |
+| `MOVED_RIGHT` | Speaker right of center — rotate camera right |
+| `CENTERED` | Speaker in deadband |
+| `STOPPED` | Stable center hold |
+| `OUT_OF_FRAME` | Locked speaker temporarily occluded |
+| `SCAN` | Search sweep (no enrolled speaker visible) |
+
+## Evidence Logging (Activity 5)
+
+Each session creates `logs/session_<speaker>_<timestamp>.csv` with:
+
+- Timestamp (ISO + Unix)
+- Speaker ID
+- Confidence score
+- Lock state (`SEARCHING` / `LOCKED`)
+- Motor command
+- Normalized face center & error
+- Face count in frame
+
+Use this log plus live demo scenarios (multiple faces, occlusion, speaker moving across frame) as assessor evidence.
+
+## Validation Scenarios
+
+1. **Multiple faces** — enroll one person; others appear as Unknown (red box); only enrolled speaker gets green TARGET box and drives servo
+2. **Occlusion** — briefly block speaker; system logs `OUT_OF_FRAME`, ESP enters scan; re-acquires when visible
+3. **Cross-frame movement** — speaker walks left/right; commands alternate `MOVED_LEFT` / `MOVED_RIGHT` then `CENTERED`/`STOPPED`
+
+## Configuration
+
+Edit `src/config.py` for team ID, deadband, similarity threshold, and default broker.
+
+Edit Wi-Fi / MQTT / servo pin in `esp32/vision_servo/vision_servo.ino` (servo pin fixed at **GPIO 13**).
+
+## Standalone Module Tests
+
+```bash
+python -m src.recognize      # multi-face recognition demo
+python -m src.face_locking --name speaker
+python -m src.embed          # embedding visualization
+```
+
+## Notes
+
+- **ESP32** (not ESP8266): firmware in `esp32/`, servo on **D13**
+- Legacy ESP8266 sketches remain in `esp8266/` for reference only
+- Python 3.10+, OpenCV, MediaPipe, ONNX Runtime, paho-mqtt

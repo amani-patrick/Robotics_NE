@@ -14,27 +14,34 @@ python -m src.haar_5pt
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple, List
+from pathlib import Path
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
-_MP_IMPORT_ERROR = None
-try:
-    import mediapipe as mp
-    try:
-        # Newer mediapipe may not export `solutions` from the top-level package
-        from mediapipe import solutions as mp_solutions  # type: ignore[attr-defined]
-    except Exception:
-        # Fallback: import the subpackage directly (works with mediapipe>=0.10.32)
-        import mediapipe.solutions as mp_solutions  # type: ignore[assignment]
+from .mp_landmarks import TasksFaceLandmarker, DEFAULT_MODEL
 
-    # Ensure mp.solutions is available even if not attached in __init__.py
-    if not hasattr(mp, "solutions"):
-        mp.solutions = mp_solutions  # type: ignore[assignment]
-except Exception as e:
-    mp = None
-    _MP_IMPORT_ERROR = e
+_MP_IMPORT_ERROR = None
+_tasks_landmarker: Optional[TasksFaceLandmarker] = None
+
+
+def _get_tasks_landmarker(num_faces: int = 5) -> Optional[TasksFaceLandmarker]:
+    global _tasks_landmarker, _MP_IMPORT_ERROR
+    if _tasks_landmarker is not None:
+        return _tasks_landmarker
+    if not DEFAULT_MODEL.exists():
+        _MP_IMPORT_ERROR = FileNotFoundError(f"Missing {DEFAULT_MODEL}")
+        return None
+    try:
+        _tasks_landmarker = TasksFaceLandmarker(
+            model_path=DEFAULT_MODEL,
+            num_faces=num_faces,
+        )
+        return _tasks_landmarker
+    except Exception as e:
+        _MP_IMPORT_ERROR = e
+        return None
 
 
 # -------------------------
@@ -178,10 +185,34 @@ def _ema(prev: Optional[np.ndarray], cur: np.ndarray, alpha: float) -> np.ndarra
     return (alpha * prev + (1.0 - alpha) * cur).astype(np.float32)
 
 
+def _haar_box_ok(w: int, h: int, frame_w: int, frame_h: int) -> bool:
+    """Reject Haar false positives (mouth patches, slivers, tiny boxes)."""
+    if w < 50 or h < 50:
+        return False
+    aspect = w / max(h, 1)
+    if aspect < 0.65 or aspect > 1.55:
+        return False
+    if w * h < 0.004 * frame_w * frame_h:
+        return False
+    return True
+
+
+def _kps_to_face_box(kps: np.ndarray, frame_w: int, frame_h: int) -> FaceKpsBox:
+    box = _bbox_from_5pt(kps, pad_x=0.55, pad_y_top=0.85, pad_y_bot=1.15)
+    box = _clip_box_xyxy(box, frame_w, frame_h)
+    x1, y1, x2, y2 = box.tolist()
+    return FaceKpsBox(
+        x1=int(round(x1)),
+        y1=int(round(y1)),
+        x2=int(round(x2)),
+        y2=int(round(y2)),
+        score=1.0,
+        kps=kps.astype(np.float32),
+    )
+
+
 def _kps_span_ok(kps: np.ndarray, min_eye_dist: float = 12.0) -> bool:
-    """
-    Quick sanity filter on 5pt geometry
-    """
+    """Quick sanity filter on 5pt geometry."""
     k = kps.astype(np.float32)
     le, re, no, lm, rm = k
 
@@ -217,28 +248,17 @@ class Haar5ptDetector:
         if self.face_cascade.empty():
             raise RuntimeError(f"Failed to load Haar cascade: {haar_xml}")
 
-        self.mp_face_mesh = None
-        if mp is not None and hasattr(mp, "solutions"):
-            self.mp_face_mesh = mp.solutions.face_mesh.FaceMesh(
-                static_image_mode=False,
-                max_num_faces=10,
-                refine_landmarks=True,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5,
-            )
+        self._tasks = _get_tasks_landmarker(num_faces=10)
+        if self._tasks is not None:
+            if self.debug:
+                print("[haar_5pt] Using MediaPipe Tasks face landmarker")
         elif self.debug:
             print(
-                "[haar_5pt] MediaPipe FaceMesh unavailable in this environment; "
-                "falling back to Haar-only 5pt estimation."
+                "[haar_5pt] MediaPipe Tasks unavailable; "
+                "falling back to filtered Haar-only 5pt estimation."
             )
             if _MP_IMPORT_ERROR is not None:
-                print(f"[haar_5pt] mediapipe import detail: {_MP_IMPORT_ERROR}")
-
-        self.IDX_LEFT_EYE = 33
-        self.IDX_RIGHT_EYE = 263
-        self.IDX_NOSE_TIP = 1
-        self.IDX_MOUTH_LEFT = 61
-        self.IDX_MOUTH_RIGHT = 291
+                print(f"[haar_5pt] detail: {_MP_IMPORT_ERROR}")
 
         self._prev_box: Optional[np.ndarray] = None
         self._prev_kps: Optional[np.ndarray] = None
@@ -246,205 +266,85 @@ class Haar5ptDetector:
     def _haar_faces(self, gray: np.ndarray) -> np.ndarray:
         faces = self.face_cascade.detectMultiScale(
             gray,
-            scaleFactor=1.1,
-            minNeighbors=5,
+            scaleFactor=1.08,
+            minNeighbors=6,
             flags=cv2.CASCADE_SCALE_IMAGE,
             minSize=self.min_size,
         )
-
         if faces is None or len(faces) == 0:
             return np.zeros((0, 4), dtype=np.int32)
-
         return faces.astype(np.int32)
 
-    def _facemesh_5pt(self, frame_bgr: np.ndarray) -> Optional[np.ndarray]:
-        if self.mp_face_mesh is None:
-            return None
+    def _detect_tasks(self, frame_bgr: np.ndarray, max_faces: int) -> Tuple[List[FaceKpsBox], Optional[object]]:
+        assert self._tasks is not None
         H, W = frame_bgr.shape[:2]
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        kps_list, raw = self._tasks.detect_with_raw(frame_bgr, max_faces=max_faces)
+        results: List[FaceKpsBox] = []
+        for kps in kps_list:
+            if not _kps_span_ok(kps, min_eye_dist=12.0):
+                continue
+            results.append(_kps_to_face_box(kps, W, H))
+        return results, raw
 
-        res = self.mp_face_mesh.process(rgb)
-        if not res.multi_face_landmarks:
-            return None
+    def _detect_haar_fallback(self, frame_bgr: np.ndarray, max_faces: int) -> List[FaceKpsBox]:
+        H, W = frame_bgr.shape[:2]
+        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        haar_faces = self._haar_faces(gray)
+        if haar_faces.shape[0] == 0:
+            return []
 
-        lm = res.multi_face_landmarks[0].landmark
-
-        idxs = [
-            self.IDX_LEFT_EYE,
-            self.IDX_RIGHT_EYE,
-            self.IDX_NOSE_TIP,
-            self.IDX_MOUTH_LEFT,
-            self.IDX_MOUTH_RIGHT,
-        ]
-
-        pts = []
-        for i in idxs:
-            p = lm[i]
-            pts.append([p.x * W, p.y * H])
-
-        kps = np.array(pts, dtype=np.float32)
-
-        if kps[0, 0] > kps[1, 0]:
-            kps[[0, 1]] = kps[[1, 0]]
-        if kps[3, 0] > kps[4, 0]:
-            kps[[3, 4]] = kps[[4, 3]]
-
-        return kps
+        areas = haar_faces[:, 2] * haar_faces[:, 3]
+        order = np.argsort(areas)[::-1]
+        results: List[FaceKpsBox] = []
+        for x, y, w, h in haar_faces[order]:
+            if not _haar_box_ok(int(w), int(h), W, H):
+                continue
+            kps = _approx_5pt_from_haar_box(int(x), int(y), int(w), int(h))
+            if not _kps_span_ok(kps, min_eye_dist=max(12.0, 0.18 * float(w))):
+                continue
+            results.append(_kps_to_face_box(kps, W, H))
+            if len(results) >= max_faces:
+                break
+        return results
 
     def detect(self, frame_bgr: np.ndarray, max_faces: int = 1) -> List[FaceKpsBox]:
         H, W = frame_bgr.shape[:2]
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
 
-        faces = self._haar_faces(gray)
-        if faces.shape[0] == 0:
-            return []
-
-        areas = faces[:, 2] * faces[:, 3]
-        i = int(np.argmax(areas))
-        x, y, w, h = faces[i].tolist()
-
-        if self.mp_face_mesh is None:
-            kps = _approx_5pt_from_haar_box(x, y, w, h)
+        if self._tasks is not None:
+            faces, _ = self._detect_tasks(frame_bgr, max_faces=max_faces)
         else:
-            kps = self._facemesh_5pt(frame_bgr)
-            if kps is None:
-                if self.debug:
-                    print("[haar_5pt] Haar face found but FaceMesh returned none -> reject")
-                return []
+            faces = self._detect_haar_fallback(frame_bgr, max_faces=max_faces)
 
-            margin = 0.35
-            x1m = x - margin * w
-            y1m = y - margin * h
-            x2m = x + (1.0 + margin) * w
-            y2m = y + (1.0 + margin) * h
-
-            inside = (
-                (kps[:, 0] >= x1m)
-                & (kps[:, 0] <= x2m)
-                & (kps[:, 1] >= y1m)
-                & (kps[:, 1] <= y2m)
-            )
-
-            if inside.mean() < 0.60:
-                if self.debug:
-                    print(
-                        "[haar_5pt] FaceMesh points not consistent with Haar box -> reject"
-                    )
-                return []
-
-        if not _kps_span_ok(kps, min_eye_dist=max(10.0, 0.18 * w)):
-            if self.debug:
-                print("[haar_5pt] 5pt geometry sanity failed -> reject")
+        if not faces:
             return []
 
-        box = _bbox_from_5pt(kps, pad_x=0.55, pad_y_top=0.85, pad_y_bot=1.15)
-        box = _clip_box_xyxy(box, W, H)
-
+        f = faces[0]
+        box = np.array([f.x1, f.y1, f.x2, f.y2], dtype=np.float32)
+        kps = f.kps
         box_s = _ema(self._prev_box, box, self.smooth_alpha)
         kps_s = _ema(self._prev_kps, kps, self.smooth_alpha)
-
         self._prev_box = box_s.copy()
         self._prev_kps = kps_s.copy()
 
         x1, y1, x2, y2 = box_s.tolist()
-        score = 1.0
-
         return [
             FaceKpsBox(
                 x1=int(round(x1)),
                 y1=int(round(y1)),
                 x2=int(round(x2)),
                 y2=int(round(y2)),
-                score=float(score),
+                score=1.0,
                 kps=kps_s.astype(np.float32),
             )
-        ][:max_faces]
+        ]
 
-    def detect_with_mesh(self, frame_bgr: np.ndarray, max_faces: int = 1) -> Tuple[List[FaceKpsBox], Optional[any]]:
-        """
-        Returns (faces, mesh_results). Iterates over all FaceMesh detections.
-        Haar validation is disabled to ensure robust multi-face detection even if Haar fails.
-        """
-        H, W = frame_bgr.shape[:2]
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-
-        if self.mp_face_mesh is None:
-            haar_faces = self._haar_faces(gray)
-            if haar_faces.shape[0] == 0:
-                return [], None
-            areas = haar_faces[:, 2] * haar_faces[:, 3]
-            order = np.argsort(areas)[::-1]
-            haar_faces = haar_faces[order][:max_faces]
-            results = []
-            for x, y, w, h in haar_faces:
-                kps = _approx_5pt_from_haar_box(int(x), int(y), int(w), int(h))
-                box = _bbox_from_5pt(kps, pad_x=0.55, pad_y_top=0.85, pad_y_bot=1.15)
-                box = _clip_box_xyxy(box, W, H)
-                x1, y1, x2, y2 = box.tolist()
-                results.append(
-                    FaceKpsBox(
-                        x1=int(round(x1)),
-                        y1=int(round(y1)),
-                        x2=int(round(x2)),
-                        y2=int(round(y2)),
-                        score=1.0,
-                        kps=kps.astype(np.float32),
-                    )
-                )
-            return results, None
-
-        # Run FaceMesh on the whole image
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        res = self.mp_face_mesh.process(rgb)
-        
-        if not res.multi_face_landmarks:
-             return [], None
-        
-        results = []
-        
-        for lm_list in res.multi_face_landmarks:
-            lm = lm_list.landmark
-            
-            idxs = [self.IDX_LEFT_EYE, self.IDX_RIGHT_EYE, self.IDX_NOSE_TIP, self.IDX_MOUTH_LEFT, self.IDX_MOUTH_RIGHT]
-            pts = [[lm[j].x * W, lm[j].y * H] for j in idxs]
-            kps = np.array(pts, dtype=np.float32)
-            
-            if kps[0, 0] > kps[1, 0]: kps[[0, 1]] = kps[[1, 0]]
-            if kps[3, 0] > kps[4, 0]: kps[[3, 4]] = kps[[4, 3]]
-            
-            # Check consistency with ANY Haar box
-            # matched = False
-            # for hf in haar_faces:
-                # x, y, w, h = hf.tolist()
-                # margin = 0.35
-                # x1m, y1m = x - margin * w, y - margin * h
-                # x2m, y2m = x + (1.0 + margin) * w, y + (1.0 + margin) * h
-                
-                # inside = ((kps[:, 0] >= x1m) & (kps[:, 0] <= x2m) & (kps[:, 1] >= y1m) & (kps[:, 1] <= y2m))
-                # if inside.mean() >= 0.60:
-                    # matched = True
-                    # break
-            
-            # if not matched:
-                # continue
-
-            if not _kps_span_ok(kps, min_eye_dist=10.0):
-                 continue
-
-            box = _bbox_from_5pt(kps, pad_x=0.55, pad_y_top=0.85, pad_y_bot=1.15)
-            box = _clip_box_xyxy(box, W, H)
-            
-            x1, y1, x2, y2 = box.tolist()
-            
-            fb = FaceKpsBox(
-                x1=int(round(x1)), y1=int(round(y1)), x2=int(round(x2)), y2=int(round(y2)),
-                score=1.0, kps=kps.astype(np.float32)
-            )
-            results.append(fb)
-            if len(results) >= max_faces:
-                break
-                
-        return results, res
+    def detect_with_mesh(
+        self, frame_bgr: np.ndarray, max_faces: int = 5
+    ) -> Tuple[List[FaceKpsBox], Optional[object]]:
+        """Multi-face detection for speaker lock. Returns (faces, raw_landmarker_result)."""
+        if self._tasks is not None:
+            return self._detect_tasks(frame_bgr, max_faces=max_faces)
+        return self._detect_haar_fallback(frame_bgr, max_faces=max_faces), None
 
 
 # -------------------------

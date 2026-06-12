@@ -57,21 +57,17 @@ class ArcFaceEmbedderONNX:
         self.out_name = self.sess.get_outputs()[0].name
         if debug:
             print("[embed] model loaded")
-            print(
-                "[embed] input:",
-                self.sess.get_inputs()[0].shape,
-                "print([embed] output:",
-                self.sess.get_outputs()[0].shape,
-            )
+            print("[embed] input:", self.sess.get_inputs()[0].shape)
+            print("[embed] output:", self.sess.get_outputs()[0].shape)
 
     def _preprocess(self, aligned_bgr: np.ndarray) -> np.ndarray:
         if aligned_bgr.shape[:2] != (self.in_h, self.in_w):
             aligned_bgr = cv2.resize(aligned_bgr, (self.in_w, self.in_h))
         rgb = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
         rgb = (rgb - 127.5) / 128.0
-        # Model expects NCHW: (1, 3, H, W)
-        rgb = rgb.transpose(2, 0, 1)
-        x = rgb[None, ...]
+
+        # Model expects NHWC: (1, H, W, 3) — do NOT transpose
+        x = np.ascontiguousarray(rgb[None, ...])
         return x.astype(np.float32)
 
     @staticmethod

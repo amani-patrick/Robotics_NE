@@ -207,10 +207,8 @@ class ArcFaceEmbedderONNX:
             )
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32)
         rgb = (rgb - 127.5) / 128.0
-        # Model expects NCHW: (1, 3, H, W)
-        rgb = rgb.transpose(2, 0, 1)
-        x = rgb[None, ...]
-        return x.astype(np.float32)
+        # Model expects NHWC: (1, H, W, 3) — do NOT transpose
+        return np.ascontiguousarray(rgb[None, ...]).astype(np.float32)
 
     @staticmethod
     def _l2_normalize(v: np.ndarray, eps: float = 1e-12) -> np.ndarray:

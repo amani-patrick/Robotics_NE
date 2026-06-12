@@ -1,0 +1,16 @@
+16:02:55 | LOCK_ACQUIRED | sim=0.65
+16:02:57 | LOCK_LOST | Target disappeared
+16:03:02 | LOCK_ACQUIRED | sim=0.60
+16:03:09 | LOCK_LOST | Target disappeared
+16:03:17 | LOCK_ACQUIRED | sim=0.62
+16:03:17 | SMILE | ratio=0.45
+16:03:20 | SMILE | ratio=0.46
+16:03:30 | LOCK_LOST | Target disappeared
+16:03:37 | LOCK_ACQUIRED | sim=0.68
+16:03:45 | LOCK_LOST | Target disappeared
+16:04:55 | LOCK_ACQUIRED | sim=0.59
+16:04:58 | LOCK_LOST | Target disappeared
+16:05:01 | LOCK_ACQUIRED | sim=0.61
+16:05:03 | LOCK_LOST | Target disappeared
+16:05:04 | LOCK_ACQUIRED | sim=0.64
+16:05:05 | LOCK_LOST | Target disappeared
